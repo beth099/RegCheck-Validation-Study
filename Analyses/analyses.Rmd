@@ -1,5 +1,5 @@
 ---
-title: "data cleaning"
+title: "analyses.Rmd"
 output:
   html_document:
     code_folding: hide
@@ -8,7 +8,7 @@ output:
 date: "2026-03-10"
 ---
 
-```{r setup, include=FALSE}
+```{r setup, message = FALSE, warning = FALSE}
 # Load packages
 
 library(readr)
@@ -28,14 +28,26 @@ library(emmeans)
 
 
 # Read in cleaned data
-data_cleaned <- read_csv("../Data/Processed/Analysis_Data/full_cleaned_data.csv") #articles that may have been coded but should be excluded
+data_cleaned <- read_csv("../Data/Processed/Analysis_Data/full_cleaned_data.csv") 
+
+# Exclude Manipulated variables for non-experimental studies (flagged by either coder)
+not_exp_articles <- data_cleaned |>
+  filter(dimension == "Manipulated variables",
+         deviation_c1 %in% "Not an experiment" | deviation_c2 %in% "Not an experiment") |>
+  pull(article_num)
+
+length(not_exp_articles)  
+
+data_cleaned <- data_cleaned |>
+  filter(!(dimension == "Manipulated variables" & article_num %in% not_exp_articles))
 
 # Need to load in round 2 of coding once we have it.
 
 options(scipen = 999) #turn off scientific notation
 options(digits = 2)
 
-knitr::opts_chunk$set(cache = TRUE, autodep = TRUE)
+knitr::opts_chunk$set(cache = TRUE, autodep = TRUE,
+                      cache.extra = tools::md5sum("../Data/Processed/Analysis_Data/full_cleaned_data.csv"))
 ```
 
 # Create pairwise data with RC and humans
@@ -180,6 +192,11 @@ stopifnot(all(data_pairs_cosine$comparison_type %in% c("human_human", "rc_human"
 
 # Analysis
 ## RQ1: Cosine similarity
+*Notes:*
+
+- Consistent with our preregistered analysis code, cosine similarity was computed only where both raters extracted text; comparisons in which either text was blank were excluded pairwise. Where a coder indicated that a dimension was not preregistered, no preregistration text was extracted, so these preregistration comparisons were excluded. Manuscript text extracted for these dimensions was retained.
+- The Manipulated variables dimension is excluded for all comparisons in studies where at least one coder indicated the study was not experimental.
+
 ### Descriptives
 #### Overall
 ```{r}
@@ -358,57 +375,42 @@ rq1a
 
 ## RQ2: Deviation agreement
 ### RQ2.i Rater-panel (preregistered)
-*Note:* We did not preregister how NAs would be treated (cases where coders indicated that the dimension was not preregistered). For the main analyses, we merge these with the "Too vague to tell/ not reported" category. We also report sensitivity checks that exclude these cases.
-```{r}
-# Prepare to merge NA with too vague to tell/ not reported
-clean_deviation <- function(x) {
-  x <- str_trim(x)
-  case_when(
-    str_detect(x, regex("not pre-?registered", ignore_case = TRUE)) ~ NA_character_,
-    str_detect(x, regex("too vague|^missing$", ignore_case = TRUE)) ~
-      "Preregistration/ Manuscript were too vague to tell or information not reported.",
-    str_detect(x, regex("^yes", ignore_case = TRUE)) ~ "Yes",
-    str_detect(x, regex("^no",  ignore_case = TRUE)) ~ "No",
-    TRUE ~ x
-  )
-}
+*Notes:* 
 
+- Our preregistration did not state how responses that a dimension was "not preregistered" would be handled. Our preregistered analysis code treated these responses as missing and excluded them pairwise. Consistent with this, comparisons in which either rater indicated that a dimension was not preregistered are excluded. 
+- The Manipulated variables dimension is excluded for all comparisons in studies where at least one coder indicated the study was not experimental. 
+- Responses indicating that the preregistration or manuscript was too vague or did not report the information are retained as a single category. 
+```{r}
 dev_levels <- c("Deviation", "No deviation", "Too vague")
 
 recode_dev <- function(x) {
-  x <- clean_deviation(x)
   case_when(
     x == "Yes" ~ "Deviation",
     x == "No"  ~ "No deviation",
     str_detect(x, "too vague") ~ "Too vague",
-    TRUE ~ NA_character_
+    x == "Not preregistered" ~ "Not preregistered",
+    TRUE ~ NA_character_   # e.g. "Could not agree"
   )
 }
 
-# Recode each rater's judgement, then rebuild agreement two ways
+# Recode each rater's judgement using recode_dev above
 rq2i_data <- pairwise_data %>%
   mutate(
-    dev_r1 = recode_dev(deviation_r1),   # <- CHECK: rater 1's deviation judgement (RC on rc_human rows)
-    dev_r2 = recode_dev(deviation_r2)    # <- CHECK: rater 2's deviation judgement
+    dev_r1 = recode_dev(deviation_r1),    
+    dev_r2 = recode_dev(deviation_r2)    
   )
 
-# Main analysis: NA -> Too vague (all rows kept)
+# Main analysis: pairs where either rater said "Not preregistered" excluded
 rq2i_main <- rq2i_data %>%
-  mutate(across(c(dev_r1, dev_r2), \(x) coalesce(x, "Too vague")),
-         deviation_agree = as.integer(dev_r1 == dev_r2))
-
-# Sensitivity check: rows with an NA from either rater excluded
-rq2i_sens <- rq2i_data %>%
-  mutate(deviation_agree = as.integer(dev_r1 == dev_r2)) %>%   # NA if either is NA
-  filter(!is.na(deviation_agree))
+  filter(!dev_r1 %in% "Not preregistered", !dev_r2 %in% "Not preregistered") %>%
+  mutate(deviation_agree = as.integer(dev_r1 == dev_r2))
 
 # Checks
+rq2i_main %>% filter(is.na(deviation_agree))   # should be 0 rows
 rq2i_main %>% count(comparison_type, deviation_agree)
-rq2i_sens %>% count(comparison_type, deviation_agree)
 ```
 
 ```{r rq2i-function}
-# Set up so that we can easily run the main analysis and sensitivity check
 run_rq2i <- function(d) {
   # Multilevel logistic model (as preregistered)
   m <- glmer(
@@ -449,7 +451,6 @@ run_rq2i <- function(d) {
 
 ```{r rq2i-results}
 rq2i_res_main <- run_rq2i(rq2i_main)
-rq2i_res_sens <- run_rq2i(rq2i_sens)
 
 # Main analysis
 rq2i_res_main$singular #singular fit issues?
@@ -460,14 +461,6 @@ rq2i_res_main$ni_criterion #non-inferiority criterion
 rq2i_res_main$contrast
 rq2i_res_main$verdict
 
-# Sensitivity check
-rq2i_res_sens$singular
-rq2i_res_sens$convergence
-summary(rq2i_res_sens$model)
-rq2i_res_sens$raw
-rq2i_res_sens$ni_criterion
-rq2i_res_sens$contrast
-rq2i_res_sens$verdict
 ```
 
 ### RQ2.ii Reference standard (not preregistered)
@@ -493,14 +486,9 @@ pairwise_data %>%                                               # n excluded as 
                                      regex("could not agree", ignore_case = TRUE)))
 rq2ii_data %>% count(humans_na = is.na(humans), rc_na = is.na(regcheck))
 
-# Main analysis: NA -> Too vague
+# Main analysis: units resolved as "Not preregistered" excluded
 rq2ii_main <- rq2ii_data %>%
-  mutate(across(c(humans, regcheck),
-                \(x) factor(coalesce(x, "Too vague"), levels = dev_levels)))
-
-# Sensitivity check: NA rows excluded
-rq2ii_sens <- rq2ii_data %>%
-  filter(!is.na(humans), !is.na(regcheck)) %>%
+  filter(!humans %in% "Not preregistered") %>%
   mutate(across(c(humans, regcheck), \(x) factor(x, levels = dev_levels)))
 ```
 
@@ -548,20 +536,16 @@ run_rq2ii <- function(d) {
 
 ```{r rq2ii-results}
 rq2ii_res_main <- run_rq2ii(rq2ii_main)
-rq2ii_res_sens <- run_rq2ii(rq2ii_sens)
 
-# Table A: confusion matrices (with totals)
+# Table A: confusion matrix (with totals)
 addmargins(rq2ii_res_main$confusion)
-addmargins(rq2ii_res_sens$confusion)
 
 # Table B: one-vs-rest by class + macro average
 rq2ii_res_main$by_class %>% mutate(across(where(is.numeric), \(x) round(x, 2)))
-rq2ii_res_sens$by_class %>% mutate(across(where(is.numeric), \(x) round(x, 2)))
 
-# Overall summaries: main vs sensitivity
-bind_rows(main = rq2ii_res_main$overall, sensitivity = rq2ii_res_sens$overall, .id = "analysis") %>%
+# Overall summary
+rq2ii_res_main$overall %>%
   mutate(across(c(accuracy, balanced_accuracy, macro_f1, mcc), \(x) round(x, 2)))
-
 ```
 
 
@@ -578,7 +562,7 @@ bind_rows(main = rq2ii_res_main$overall, sensitivity = rq2ii_res_sens$overall, .
  
 ## RQ2a: Deviation agreement by dimension
 
-### Build long dataset (main: NA -> Too vague; sensitivity: NA excluded)
+### Build long dataset
 ```{r rq2a-data}
 # One row per rater x article x dimension (for alpha / AC1)
 rq2a_ratings <- bind_rows(
@@ -586,19 +570,14 @@ rq2a_ratings <- bind_rows(
   pairwise_data |> select(article_num, study_num, dimension, coder = rater2, deviation = deviation_r2)
 ) |>
   distinct() |>   # each rating appears in several pairs
-  mutate(deviation = recode_dev(deviation))   # Deviation / No deviation / Too vague / NA
+  mutate(deviation = recode_dev(deviation))   # Deviation / No deviation / Too vague / Not preregistered
 
 # Check: no rater should have >1 rating per article x dimension
 rq2a_ratings |> count(article_num, dimension, coder) |> filter(n > 1)
 
-# Main analysis: NA -> Too vague
+# Main analysis: "Not preregistered" ratings excluded (alpha/AC1 handle missing ratings)
 rq2a_ratings_main <- rq2a_ratings |>
-  mutate(deviation     = coalesce(deviation, "Too vague"),
-         deviation_num = as.integer(factor(deviation, levels = dev_levels)))
-
-# Sensitivity check: NA ratings excluded
-rq2a_ratings_sens <- rq2a_ratings |>
-  filter(!is.na(deviation)) |>
+  filter(deviation != "Not preregistered") |>
   mutate(deviation_num = as.integer(factor(deviation, levels = dev_levels)))
 ```
 
@@ -658,9 +637,9 @@ compute_ac1_by_dim <- function(ratings, coders_filter, wts = "unweighted") {
     ungroup()
 }
 
-# All RQ2a outputs for one version of the data
-# pairs   = pairwise agreement data from RQ2.i (rq2i_main or rq2i_sens)
-# ratings = long ratings (rq2a_ratings_main or rq2a_ratings_sens)
+# All RQ2a outputs
+# pairs   = pairwise agreement data from RQ2.i 
+# ratings = long ratings 
 run_rq2a <- function(pairs, ratings) {
   agree <- pairs %>%
     summarise(
@@ -690,11 +669,8 @@ run_rq2a <- function(pairs, ratings) {
 ### Results
 ```{r rq2a-results}
 rq2a_res_main <- run_rq2a(rq2i_main, rq2a_ratings_main)
-rq2a_res_sens <- run_rq2a(rq2i_sens, rq2a_ratings_sens)
 
 rq2a_res_main %>% mutate(across(where(is.double), \(x) round(x, 2)))
-rq2a_res_sens %>% mutate(across(where(is.double), \(x) round(x, 2)))
-
 ```
 
 ############--------------------- END ---------------------############

@@ -121,14 +121,21 @@ write.csv(human_processed, file = "../Data/Processed/human_processed.csv", row.n
 ```{r}
 data_long <- human_processed %>%
   select(
-    article_num, coder, study_num,
+    article_num, coder, study_num, experimental,   
     matches("^(hypothesis|datas|inex|samplesize|manvars|measurvars|stats|transf|missd)_(prereg|paper|notreg|deviation|concerns|conf|comments)$")
   ) %>%
   pivot_longer(
-    cols = -c(article_num, coder, study_num),
+    cols = -c(article_num, coder, study_num, experimental),   
     names_to  = c("dimension", ".value"),
     names_pattern = "^(.+?)_(prereg|paper|notreg|deviation|concerns|conf|comments)$"
-  )
+  ) %>%
+  mutate(deviation = case_when(
+    dimension == "manvars" & str_detect(experimental, "^No") ~ "Not an experiment",
+    !is.na(notreg) ~ "Not preregistered",
+    str_detect(deviation, regex("too vague", ignore_case = TRUE)) ~
+      "Preregistration and/or manuscript were too vague to tell or not reported",
+    TRUE ~ deviation
+  ))
 ```
 
 ## Convert to pairwise comparisons
@@ -276,7 +283,8 @@ full_cleaned_data <- left_join(human_paired_resolved, regcheckdata_cleaned, by =
 clean_deviation <- function(x) {
   x <- str_trim(x)
   case_when(
-      str_detect(x, regex("not pre-?registered", ignore_case = TRUE)) ~ NA_character_, # to match individual codings where coders previously indicated that the dimension was not preregistered and then this variable was coded as NA
+      x == "Not an experiment" ~ x,
+      str_detect(x, regex("not pre-?registered", ignore_case = TRUE)) ~ "Not preregistered",
       str_detect(x, regex("too vague|^missing$", ignore_case = TRUE)) ~
       "Preregistration/ Manuscript were too vague to tell or information not reported.",
     str_detect(x, regex("^yes", ignore_case = TRUE)) ~ "Yes",
@@ -290,7 +298,7 @@ full_cleaned_data <- full_cleaned_data |>
                   regcheck_deviation_judgment, final_deviation_decision),
                 clean_deviation))
 
-# Check: should show only the three labels (plus NA)
+# Check: shows all possible deviation options
 full_cleaned_data |>
   select(deviation_c1, deviation_c2, regcheck_deviation_judgment, final_deviation_decision) |>
   pivot_longer(everything()) |>
@@ -380,13 +388,32 @@ clean_text <- function(x) {
   if_else(str_detect(str_to_lower(x), not_reported), NA_character_, x)
 }
 
+# Text cleaning is slow: cache the cleaned text columns, re-use if already run.
+# Delete the .rds file to force a re-run (e.g. if raw text or clean_text() changes).
+text_cache <- "../Data/Processed/cleaned_text_cache.rds"
+key_cols   <- c("article_num", "dimension", "coder_pair")
+
+stopifnot(!anyDuplicated(full_cleaned_data[key_cols]))   # keys must be unique
+
+if (file.exists(text_cache)) {
+  cleaned_text <- readRDS(text_cache)
+} else {
+  cleaned_text <- full_cleaned_data |>
+    select(all_of(key_cols), any_of(text_cols)) |>
+    mutate(across(any_of(text_cols), clean_text),
+           across(c(paper_c1, paper_c2), fix_ligatures))
+  saveRDS(cleaned_text, text_cache)
+}
+
 full_cleaned_data <- full_cleaned_data |>
-     mutate(across(any_of(text_cols), clean_text),
-            across(c(paper_c1, paper_c2), fix_ligatures))
+  select(-any_of(text_cols)) |>
+  left_join(cleaned_text, by = key_cols)
 
 ```
 
 ```{r}
+is_blank <- function(x) is.na(x) | str_trim(x) == ""
+
 # checks
 long_text <- full_cleaned_data |>
   select(any_of(text_cols)) |>
